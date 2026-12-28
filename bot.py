@@ -36,8 +36,11 @@ def parse_task_file(filepath):
             line = line.rstrip()
 
             if line.startswith("User:"):
+                if current_phrase and username:
+                    users[username].append(current_phrase.strip())
+
                 username = line.replace("User:", "").strip().lstrip("@")
-                users[username] = []
+                users.setdefault(username, [])
                 current_phrase = None
 
             elif line.startswith("-"):
@@ -60,7 +63,7 @@ def parse_task_file(filepath):
 def send_phrase(user_id, username):
 
     db.cursor.execute(
-        "SELECT id, phrase FROM tasks WHERE username=? AND approved IS NULL",
+        "SELECT id, phrase FROM tasks WHERE username=? AND (approved IS NULL OR approved=0) ORDER BY id",
         (username,)
     )
 
@@ -105,6 +108,15 @@ def start(message):
         user_id, 
         f"👋 Привіт @{username}!",
         reply_markup=markur)
+
+    db.cursor.execute(
+        "SELECT COUNT(*) FROM tasks WHERE username=? AND (approved IS NULL OR approved=0)",
+        (username,)
+    )
+    count = db.cursor.fetchone()[0]
+
+    if count:
+        bot.send_message(user_id, f"🔔 У тебе є фрази для озвучки: {count}\nНатисни «Почати🎤»")
 
 # ---------------- User static ----------------
 
@@ -210,7 +222,7 @@ def voice(message):
     task_id = user_states[user_id]
 
     db.cursor.execute(
-        "UPDATE tasks SET voice_id=? WHERE id=?",
+        "UPDATE tasks SET voice_id=?, approved=NULL WHERE id=?",
         (message.voice.file_id, task_id)
     )
     db.conn.commit()
@@ -407,6 +419,10 @@ def reject_reason(message):
     user_id = data["user_id"]
     reason_type = data["type"]
 
+    if reason_type != message.content_type:
+        bot.send_message(ADMIN_ID, "❗ Надішли правильний тип (текст або голос)")
+        return
+
     waiting_for_reason.pop(message.from_user.id, None)
 
     db.cursor.execute(
@@ -415,24 +431,23 @@ def reject_reason(message):
     )
     db.conn.commit()
 
-    if reason_type == "text" and message.content_type == "text":
+    if not user_id:
+        bot.send_message(ADMIN_ID, "⚠️ Фразу відхилено, але людину не знайдено, повідомлення не надіслано.")
+        return
 
-        bot.send_message(
-            user_id,
-            f"❌ Відхилено\n\nПричина:\n{message.text}\n\n🔄 Запиши ще раз"
-        )
+    db.cursor.execute("SELECT phrase FROM tasks WHERE id=?", (task_id,))
+    phrase = db.cursor.fetchone()[0]
 
-    elif reason_type == "voice" and message.content_type == "voice":
+    # наступне голосове запишеться саме в цю фразу
+    user_states[user_id] = task_id
 
+    if reason_type == "text":
+        bot.send_message(user_id, f"❌ Відхилено\n\nПричина:\n{message.text}")
+    else:
         bot.send_message(user_id, "❌ Відхилено\nПричина (голосове):")
         bot.send_voice(user_id, message.voice.file_id)
-        bot.send_message(user_id, "🔄 Запиши ще раз")
 
-    else:
-        bot.send_message("ADMIN_ID", "❗ Надішли правильний тип (текст або голос)")
-        return
-  
-
+    bot.send_message(user_id, f"🔄 Запиши ще раз:\n\n{phrase}")
 
 # ---------------- FILE UPLOAD ----------------
 
@@ -455,7 +470,14 @@ def upload_file(message):
 
     users_tasks = parse_task_file(filepath)
 
+    total = 0
+    report = []
+
     for username, phrases in users_tasks.items():
+
+        if not phrases:
+            report.append(f"⚠️ @{username}: фраз не знайдено")
+            continue
 
         for phrase in phrases:
 
@@ -465,6 +487,7 @@ def upload_file(message):
             )
 
         db.conn.commit()
+        total += len(phrases)
 
         db.cursor.execute(
             "SELECT user_id FROM users WHERE username=?",
@@ -473,13 +496,24 @@ def upload_file(message):
 
         user = db.cursor.fetchone()
 
-        if user:
+        if not user:
+            report.append(f"⚠️ @{username}: {len(phrases)}, не знає про них (не натискав /start або username інший)")
+            continue
+
+        try:
             bot.send_message(
                 user[0],
-                f"🔔 Тобі призначили {len(phrases)} фраз\nНапиши /start"
+                f"🔔 Тобі призначили фрази: {len(phrases)}\nНатисни «Почати🎤»"
             )
+            report.append(f"✅ @{username}: {len(phrases)}, сповіщення надіслано")
+        except Exception as e:
+            print(f"Не вдалося сповістити @{username}: {e}")
+            report.append(f"❌ @{username}: {len(phrases)}, сповіщення не дійшло")
 
-    bot.send_message(ADMIN_ID, "✅ Файл оброблено")
+    if total:
+        bot.send_message(ADMIN_ID, f"📄 Додано фраз: {total}\n\n" + "\n".join(report))
+    else:
+        bot.send_message(ADMIN_ID, "⚠️ Фраз не знайдено. Перевір формат: рядок «User: @username», далі фрази з «-».")
 
 # ---------------- RUN ----------------
 
