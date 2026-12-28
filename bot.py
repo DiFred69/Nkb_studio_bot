@@ -58,6 +58,20 @@ def parse_task_file(filepath):
 
     return users
 
+# ---------------- KEYBOARD ----------------
+
+def keyboard(show_start=False):
+
+    markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
+
+    if show_start:
+        markup.add("Почати🎤", "Статистика📊")
+        markup.add("Прогрес")
+    else:
+        markup.add("Прогрес", "Статистика📊")
+
+    return markup
+
 # ---------------- SEND PHRASE ----------------
 
 def send_phrase(user_id, username):
@@ -70,7 +84,7 @@ def send_phrase(user_id, username):
     tasks = db.cursor.fetchall()
 
     if not tasks:
-        bot.send_message(user_id, "✅ Усі фрази виконані!")
+        bot.send_message(user_id, "✅ Усі фрази виконані!", reply_markup=keyboard())
         return
 
     task_id, phrase = tasks[0]
@@ -79,7 +93,8 @@ def send_phrase(user_id, username):
 
     bot.send_message(
         user_id,
-        f"🎙 Озвуч фразу:\n\n{phrase}"
+        f"🎙 Озвуч фразу:\n\n{phrase}",
+        reply_markup=keyboard()
     )
 
 # ---------------- START ----------------
@@ -100,23 +115,18 @@ def start(message):
     )
     db.conn.commit()
 
-    markur = types.ReplyKeyboardMarkup(resize_keyboard=True)
-    markur.add("Почати🎤","Статистика📊")
-    markur.add("Прогрес")
-
-    bot.send_message(
-        user_id, 
-        f"👋 Привіт @{username}!",
-        reply_markup=markur)
-
     db.cursor.execute(
         "SELECT COUNT(*) FROM tasks WHERE username=? AND (approved IS NULL OR approved=0)",
         (username,)
     )
     count = db.cursor.fetchone()[0]
 
+    text = f"👋 Привіт @{username}!"
+
     if count:
-        bot.send_message(user_id, f"🔔 У тебе є фрази для озвучки: {count}\nНатисни «Почати🎤»")
+        text += f"\n\n🔔 У тебе є фрази для озвучки: {count}\nНатисни «Почати🎤»"
+
+    bot.send_message(user_id, text, reply_markup=keyboard(count > 0))
 
 # ---------------- User static ----------------
 
@@ -128,7 +138,7 @@ def handle_message(message):
     if text == "Почати🎤":
         send_phrase(message.chat.id, username)
 
-    elif text == "Статистика📊":
+    else:
 
         db.cursor.execute(
             "SELECT COUNT(*) FROM tasks WHERE username=?",
@@ -156,7 +166,7 @@ def handle_message(message):
 
         bot.send_message(
             message.chat.id,
-            f"""📊 Твоя статистика:
+            f"""📊 Твоя статистика за весь час:
 
 🎙 Всього: {total}
 ✅ Прийнято: {approved}
@@ -173,13 +183,13 @@ def progress(message):
     username = message.from_user.username
 
     db.cursor.execute(
-         "SELECT COUNT(*) FROM tasks WHERE username=?",
+         "SELECT COUNT(*) FROM tasks WHERE username=? AND archived=0",
          (username,)
     )
     total = db.cursor.fetchone()[0]
 
     db.cursor.execute(
-        "SELECT COUNT(*) FROM tasks WHERE username=? AND approved=1",
+        "SELECT COUNT(*) FROM tasks WHERE username=? AND approved=1 AND archived=0",
         (username,)
     )
 
@@ -216,7 +226,12 @@ def voice(message):
     username = message.from_user.username
 
     if user_id not in user_states:
-        bot.send_message(user_id, "Напиши /start")
+        if not username:
+            bot.send_message(user_id, "Напиши /start")
+            return
+
+        bot.send_message(user_id, "⚠️ Це голосове не збережено. Запиши фразу ще раз.")
+        send_phrase(user_id, username)
         return
 
     task_id = user_states[user_id]
@@ -373,6 +388,17 @@ def admin_buttons(call):
             )
             send_phrase(user_id, username)
 
+        db.cursor.execute(
+            "SELECT COUNT(*) FROM tasks WHERE username=? AND (approved IS NULL OR approved=0)",
+            (username,)
+        )
+        left = db.cursor.fetchone()[0]
+
+        if left:
+            bot.send_message(ADMIN_ID, f"✅ Прийнято. Очікуємо на нову фразу від @{username} (залишилось: {left})")
+        else:
+            bot.send_message(ADMIN_ID, f"🎉 Прийнято. @{username} виконав усі фрази")
+
     # ===================== REJECT =====================
     elif call.data.startswith("reject_"):
 
@@ -435,8 +461,8 @@ def reject_reason(message):
         bot.send_message(ADMIN_ID, "⚠️ Фразу відхилено, але людину не знайдено, повідомлення не надіслано.")
         return
 
-    db.cursor.execute("SELECT phrase FROM tasks WHERE id=?", (task_id,))
-    phrase = db.cursor.fetchone()[0]
+    db.cursor.execute("SELECT phrase, username FROM tasks WHERE id=?", (task_id,))
+    phrase, username = db.cursor.fetchone()
 
     # наступне голосове запишеться саме в цю фразу
     user_states[user_id] = task_id
@@ -447,7 +473,8 @@ def reject_reason(message):
         bot.send_message(user_id, "❌ Відхилено\nПричина (голосове):")
         bot.send_voice(user_id, message.voice.file_id)
 
-    bot.send_message(user_id, f"🔄 Запиши ще раз:\n\n{phrase}")
+    bot.send_message(user_id, f"🔄 Запиши ще раз:\n\n{phrase}", reply_markup=keyboard())
+    bot.send_message(ADMIN_ID, f"❌ Відхилено. Очікуємо на нову озвучку від @{username}")
 
 # ---------------- FILE UPLOAD ----------------
 
@@ -479,6 +506,15 @@ def upload_file(message):
             report.append(f"⚠️ @{username}: фраз не знайдено")
             continue
 
+        # якщо попереднє завдання виконане повністю, прогрес починається заново
+        db.cursor.execute(
+            "SELECT COUNT(*) FROM tasks WHERE username=? AND (approved IS NULL OR approved=0)",
+            (username,)
+        )
+
+        if db.cursor.fetchone()[0] == 0:
+            db.cursor.execute("UPDATE tasks SET archived=1 WHERE username=?", (username,))
+
         for phrase in phrases:
 
             db.cursor.execute(
@@ -503,7 +539,8 @@ def upload_file(message):
         try:
             bot.send_message(
                 user[0],
-                f"🔔 Тобі призначили фрази: {len(phrases)}\nНатисни «Почати🎤»"
+                f"🔔 Тобі призначили фрази: {len(phrases)}\nНатисни «Почати🎤»",
+                reply_markup=keyboard(True)
             )
             report.append(f"✅ @{username}: {len(phrases)}, сповіщення надіслано")
         except Exception as e:

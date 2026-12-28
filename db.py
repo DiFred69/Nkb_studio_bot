@@ -22,4 +22,9 @@ def init_db():
     )
     """)
 
+    cursor.execute("PRAGMA table_info(tasks)")
+    if "archived" not in [column[1] for column in cursor.fetchall()]:
+        cursor.execute("ALTER TABLE tasks ADD COLUMN archived INTEGER DEFAULT 0")
+        cursor.execute("UPDATE tasks SET archived=1 WHERE approved=1")
+
     conn.commit()
